@@ -230,6 +230,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_export(&mut self, name: &str) -> Result<ShortExport> {
+        let duplicate = |modifier: &str| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("duplicate {modifier} for export {name}"),
+            )
+        };
+
         let token = self.read();
         let (name, ext_name) = if token.kind == TokenKind::Equal {
             let target = self.read_export_target()?;
@@ -241,11 +248,10 @@ impl<'a> Parser<'a> {
 
         // A bare export is a public function imported by name, with no weak
         // alias and a zero hint. Only NONAME makes the ordinal the lookup key.
-        // As in LLVM, repeated flags stay set and later assignments overwrite
-        // earlier ones. The parser does not require unique modifiers.
-        // https://github.com/llvm/llvm-project/blob/09c2b7c35/llvm/lib/Object/COFFModuleDefinition.cpp#L244-L289
-        let mut alias_target = "";
-        let mut ordinal = 0;
+        // Keep explicit values distinct from omissions until duplicate checks
+        // are complete, even for @0 and an empty quoted alias.
+        let mut alias_target = None;
+        let mut ordinal = None;
         let mut no_name = false;
         let mut data = false;
         let mut private = false;
@@ -269,12 +275,15 @@ impl<'a> Parser<'a> {
                     self.stack.push(token);
                     break;
                 };
-                ordinal = digits.parse().map_err(|error| {
+                let value = digits.parse().map_err(|error| {
                     Error::new(
                         ErrorKind::InvalidInput,
                         format!("invalid ordinal {digits}: {error}"),
                     )
                 })?;
+                if ordinal.replace(value).is_some() {
+                    return Err(duplicate("ordinal"));
+                }
                 let token = self.read();
                 if token.kind == TokenKind::KwNoname {
                     no_name = true;
@@ -284,25 +293,35 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            match token.kind {
-                TokenKind::KwData => {
-                    data = true;
-                }
-                TokenKind::KwConstant => {
-                    constant = true;
-                }
-                TokenKind::KwPrivate => {
-                    private = true;
+            let flag = match token.kind {
+                TokenKind::KwData => &mut data,
+                TokenKind::KwConstant => &mut constant,
+                TokenKind::KwPrivate => &mut private,
+                TokenKind::KwNoname => {
+                    if no_name {
+                        return Err(duplicate("NONAME"));
+                    }
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "NONAME must follow an ordinal",
+                    ));
                 }
                 TokenKind::EqualEqual => {
-                    alias_target = self.read_export_target()?;
+                    let target = self.read_export_target()?;
+                    if alias_target.replace(target).is_some() {
+                        return Err(duplicate("alias"));
+                    }
                     // Skipped mingw i386 handling
                     // See https://github.com/llvm/llvm-project/blob/09c2b7c35af8c4bad39f03e9f60df8bd07323028/llvm/lib/Object/COFFModuleDefinition.cpp#L282-L283
+                    continue;
                 }
                 _ => {
                     self.stack.push(token);
                     break;
                 }
+            };
+            if std::mem::replace(flag, true) {
+                return Err(duplicate(token.unwrap_value()));
             }
         }
 
@@ -320,8 +339,8 @@ impl<'a> Parser<'a> {
             name: decorate(name),
             ext_name: ext_name.map(decorate),
             symbol_name: String::new(),
-            alias_target: alias_target.to_owned(),
-            ordinal,
+            alias_target: alias_target.unwrap_or_default().to_owned(),
+            ordinal: ordinal.unwrap_or_default(),
             no_name,
             data,
             private,
@@ -471,6 +490,42 @@ mod test {
             assert_eq!(export.ext_name.as_deref(), Some("foo"), "{input}");
             assert_eq!(export.alias_target, "baz", "{input}");
         }
+    }
+
+    #[test]
+    fn test_duplicate_export_modifiers() {
+        for (modifiers, duplicate) in [
+            ("@0 @ 2", "ordinal"),
+            ("@ 1 NONAME @2", "ordinal"),
+            ("@1 NONAME NONAME", "NONAME"),
+            ("DATA PRIVATE DATA", "DATA"),
+            ("CONSTANT CONSTANT", "CONSTANT"),
+            ("PRIVATE PRIVATE", "PRIVATE"),
+            ("== first == second", "alias"),
+            ("==first==second", "alias"),
+            ("== \"\" == second", "alias"),
+        ] {
+            let input = format!("EXPORTS foo {modifiers}\n");
+            let err = ModuleDef::parse(&input, MachineType::AMD64).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.to_string().contains(duplicate), "{input}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_modifiers_are_per_export() {
+        let def = ModuleDef::parse(
+            "EXPORTS\nfoo DATA @1 NONAME == first\n@fast@4 @ 2 NONAME DATA == second\n",
+            MachineType::AMD64,
+        )
+        .unwrap();
+        assert_eq!(def.exports.len(), 2);
+        let export = &def.exports[1];
+        assert_eq!(export.name, "@fast@4");
+        assert_eq!(export.ordinal, 2);
+        assert_eq!(export.alias_target, "second");
+        assert!(export.no_name);
+        assert!(export.data);
     }
 
     #[test]
