@@ -5,7 +5,7 @@ use std::io::{Error, Seek, Write};
 pub mod def;
 /// GNU binutils flavored import library
 #[cfg(feature = "gnu")]
-mod gnu;
+pub mod gnu;
 /// MSVC flavored import library
 #[cfg(feature = "msvc")]
 mod msvc;

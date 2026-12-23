@@ -193,3 +193,78 @@ fn independent_import_libraries() {
         }
     }
 }
+
+#[test]
+fn explicit_imports() {
+    use implib::gnu::{write_import_library, Import, ImportKind, Lookup};
+
+    // The linker symbol and the DLL export need not be the same, even
+    // after accounting for i386's leading underscore.
+    let imports = [
+        Import {
+            symbol: "_local@4",
+            kind: ImportKind::Function,
+            lookup: Lookup::Name {
+                name: "_remote",
+                hint: 0x1234,
+            },
+        },
+        Import {
+            symbol: "_value",
+            kind: ImportKind::Data,
+            lookup: Lookup::Ordinal(0),
+        },
+    ];
+    let mut out = Cursor::new(Vec::new());
+    write_import_library("foo.dll", MachineType::I386, None, imports, &mut out)
+        .expect("write explicit i386 imports");
+    let members = foo_dll_objects(out.get_ref(), "explicit i386 imports");
+    let object = |symbol: &str| {
+        members
+            .iter()
+            .find(|(_, o)| o.symbol_by_name(symbol).is_some())
+            .unwrap_or_else(|| panic!("missing i386 symbol {symbol}"))
+    };
+    let (name, function) = object("_local@4");
+    assert!(
+        function.symbol_by_name("__imp__local@4").is_some(),
+        "{name}: missing import pointer"
+    );
+    let section = function
+        .section_by_name(".idata$6")
+        .expect("missing function hint/name");
+    assert_eq!(
+        section.data().expect("read hint/name"),
+        b"\x34\x12_remote\0",
+        "{name}: hint/name"
+    );
+    let (name, data) = object("__imp__value");
+    assert!(
+        data.symbol_by_name("_value").is_none(),
+        "{name}: unexpected data thunk"
+    );
+    let section = data.section_by_name(".idata$5").expect("missing data IAT");
+    assert_eq!(
+        section.data().expect("read IAT"),
+        0x8000_0000u32.to_le_bytes(),
+        "{name}: ordinal zero"
+    );
+}
+
+#[test]
+fn reject_nul_in_dll_export_name() {
+    use implib::gnu::{write_import_library, Import, ImportKind, Lookup};
+
+    let import = Import {
+        symbol: "local",
+        kind: ImportKind::Function,
+        lookup: Lookup::Name {
+            name: "remote\0suffix",
+            hint: 0,
+        },
+    };
+    let mut out = Cursor::new(Vec::new());
+    let error = write_import_library("foo.dll", MachineType::AMD64, None, [import], &mut out)
+        .expect_err("a NUL would truncate the DLL export name");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+}

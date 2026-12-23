@@ -79,23 +79,23 @@ fn append_thunk(obj: &mut Object<'_>, section: SectionId, ordinal: Option<u16>) 
 
 /// A symbol provided by the import library and its lookup in the DLL.
 #[derive(Debug, Clone, Copy)]
-struct Import<'a> {
+pub struct Import<'a> {
     /// Linker symbol, including any calling convention decoration.
-    symbol: &'a str,
-    kind: ImportKind,
-    lookup: Lookup<'a>,
+    pub symbol: &'a str,
+    pub kind: ImportKind,
+    pub lookup: Lookup<'a>,
 }
 
 /// Only function imports need a jump stub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ImportKind {
+pub enum ImportKind {
     Function,
     Data,
 }
 
 /// How the Windows loader resolves an import.
 #[derive(Debug, Clone, Copy)]
-enum Lookup<'a> {
+pub enum Lookup<'a> {
     /// Look up the exact DLL export name. Use a hint of zero if unknown.
     Name { name: &'a str, hint: u16 },
     /// Look up the ordinal without emitting a hint/name entry.
@@ -139,9 +139,11 @@ pub(super) fn write_def<W: Write + Seek>(
 
 /// Write a GNU import library using the supplied names verbatim.
 ///
+/// As with the .def writer, ARM64EC and ARM64X select ordinary ARM64 objects.
+///
 /// Use distinct IDs when linking several libraries for the same DLL, as
 /// described in [`ImportLibrary::with_gnu_import_id`](crate::ImportLibrary::with_gnu_import_id).
-fn write_import_library<'a, W: Write + Seek>(
+pub fn write_import_library<'a, W: Write + Seek>(
     dll: &str,
     machine: MachineType,
     import_id: Option<u128>,
