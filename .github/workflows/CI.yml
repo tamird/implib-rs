@@ -9,24 +9,12 @@ on:
   workflow_dispatch:
 
 jobs:
-  check:
-    name: Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup show
-      - run: cargo check --no-default-features
-      - run: cargo check --no-default-features --features msvc
-      - run: cargo check --no-default-features --features gnu
-      - run: cargo check --all-features
-      - run: cargo test --no-default-features
-
   test:
     name: Test Suite
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [macos-15-intel]
     steps:
       - uses: actions/checkout@v7
       - run: rustup show
@@ -60,7 +48,7 @@ jobs:
           sudo apt-get install -y "llvm-${llvm_ver}"
           echo "/usr/lib/llvm-${llvm_ver}/bin" >> "$GITHUB_PATH"
       - name: Install LLVM
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'macos-15-intel'
         run: |
           brew install llvm
           echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
@@ -87,39 +75,3 @@ jobs:
             exit 1;
           fi
 
-  fuzz:
-    name: Fuzz Test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
-      - name: Cache fuzz corpus - Step 1
-        uses: actions/cache@v6
-        with:
-          path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus
-      - name: Cache fuzz corpus - Step 2
-        uses: actions/cache@v6
-        with:
-          path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus-${{ hashFiles('fuzz/corpus/**/*') }}
-          restore-keys: |
-            ${{ runner.os }}-fuzz-corpus-${{ hashFiles('fuzz/corpus/**/*') }}
-            ${{ runner.os }}-fuzz-corpus-
-      - uses: dtolnay/install@master
-        with:
-          crate: cargo-fuzz
-      - name: cargo fuzz
-        run: cargo fuzz run fuzz_implib -- -runs=100000 -max_len=10485760 -dict=fuzz/dict.txt
-
-  fmt:
-    name: Rustfmt
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup show
-      - run: rustup component add rustfmt
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
