@@ -153,9 +153,7 @@ impl ImportLibrary {
                 "MSVC import library unsupported, enable 'msvc' feature to use it",
             )),
             #[cfg(feature = "gnu")]
-            Flavor::Gnu => {
-                gnu::write_import_library(&self.def, self.machine, self.gnu_import_id, writer)
-            }
+            Flavor::Gnu => gnu::write_def(&self.def, self.machine, self.gnu_import_id, writer),
             #[cfg(not(feature = "gnu"))]
             Flavor::Gnu => Err(Error::new(
                 std::io::ErrorKind::Unsupported,

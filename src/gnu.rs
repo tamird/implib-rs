@@ -10,7 +10,7 @@ use ar_archive_writer::{
     write_archive_to_stream, ArchiveKind, NewArchiveMember, DEFAULT_OBJECT_READER,
 };
 
-use crate::def::{ModuleDef, ParseOptions, ShortExport};
+use crate::def::ModuleDef;
 use crate::MachineType;
 
 const JMP_IX86_BYTES: [u8; 8] = [0xff, 0x25, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90];
@@ -77,24 +77,87 @@ fn append_thunk(obj: &mut Object<'_>, section: SectionId, ordinal: Option<u16>) 
     }
 }
 
-/// Write a GNU import library from exports normalized by ImportLibrary::from_defs.
-pub(super) fn write_import_library<W: Write + Seek>(
+/// A symbol provided by the import library and its lookup in the DLL.
+#[derive(Debug, Clone, Copy)]
+struct Import<'a> {
+    /// Linker symbol, including any calling convention decoration.
+    symbol: &'a str,
+    kind: ImportKind,
+    lookup: Lookup<'a>,
+}
+
+/// Only function imports need a jump stub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportKind {
+    Function,
+    Data,
+}
+
+/// How the Windows loader resolves an import.
+#[derive(Debug, Clone, Copy)]
+enum Lookup<'a> {
+    /// Look up the exact DLL export name. Use a hint of zero if unknown.
+    Name { name: &'a str, hint: u16 },
+    /// Look up the ordinal without emitting a hint/name entry.
+    Ordinal(u16),
+}
+
+pub(super) fn write_def<W: Write + Seek>(
     def: &ModuleDef,
     machine: MachineType,
     import_id: Option<u128>,
     writer: &mut W,
 ) -> Result<(), Error> {
-    let factory = ObjectFactory::new(&def.import_name, machine, import_id)?;
-    // Number exports in definition order before reversing the archive, so
+    let imports = def.exports.iter().map(|export| {
+        let lookup = if export.no_name {
+            Lookup::Ordinal(export.ordinal)
+        } else {
+            // Undo only the prefix added by the parser. The original DLL
+            // export name may itself start with an underscore.
+            let name = export
+                .name
+                .strip_prefix('_')
+                .filter(|name| def.parse_options.should_prefix(machine, name))
+                .unwrap_or(&export.name);
+            Lookup::Name {
+                name,
+                hint: export.ordinal,
+            }
+        };
+        Import {
+            symbol: &export.name,
+            kind: if export.data {
+                ImportKind::Data
+            } else {
+                ImportKind::Function
+            },
+            lookup,
+        }
+    });
+    write_import_library(&def.import_name, machine, import_id, imports, writer)
+}
+
+/// Write a GNU import library using the supplied names verbatim.
+///
+/// Use distinct IDs when linking several libraries for the same DLL, as
+/// described in [`ImportLibrary::with_gnu_import_id`](crate::ImportLibrary::with_gnu_import_id).
+fn write_import_library<'a, W: Write + Seek>(
+    dll: &str,
+    machine: MachineType,
+    import_id: Option<u128>,
+    imports: impl IntoIterator<Item = Import<'a>>,
+    writer: &mut W,
+) -> Result<(), Error> {
+    let factory = ObjectFactory::new(dll, machine, import_id)?;
+    // Number imports in declaration order before reversing the archive, so
     // the tail comes first, followed by the head and then the imports.
-    let members = def
-        .exports
-        .iter()
+    let mut members = imports
+        .into_iter()
         .enumerate()
-        .map(|(seq, export)| factory.make_one(seq, export, def.parse_options))
+        .map(|(seq, import)| factory.make_one(seq, import))
         .chain([factory.make_head(), factory.make_tail()])
-        .rev()
         .collect::<Result<Vec<_>, _>>()?;
+    members.reverse();
     write_archive_to_stream(writer, &members, ArchiveKind::Gnu, false, None)
 }
 
@@ -301,16 +364,11 @@ impl<'a> ObjectFactory<'a> {
         archive_member(obj, format!("{}_a_t.o", self.stem))
     }
 
-    fn make_one(
-        &self,
-        seq: usize,
-        export: &ShortExport,
-        options: ParseOptions,
-    ) -> Result<NewArchiveMember<'static>, Error> {
-        if export.name.contains('\0') {
+    fn make_one(&self, seq: usize, import: Import<'_>) -> Result<NewArchiveMember<'static>, Error> {
+        if import.symbol.contains('\0') {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
-                "export name contains null byte".to_string(),
+                "linker symbol contains null byte",
             ));
         }
 
@@ -388,9 +446,9 @@ impl<'a> ObjectFactory<'a> {
         // All subsequent symbols should be added unmangled.
         obj.mangling = Mangling::None;
 
-        if !export.data {
+        if import.kind == ImportKind::Function {
             let exp_sym = Symbol {
-                name: export.name.as_bytes().to_vec(),
+                name: import.symbol.as_bytes().to_vec(),
                 value: 0,
                 size: 0,
                 kind: SymbolKind::Data,
@@ -402,7 +460,7 @@ impl<'a> ObjectFactory<'a> {
             obj.add_symbol(exp_sym);
         }
         let exp_imp_sym = Symbol {
-            name: format!("__imp_{}", export.name).into_bytes(),
+            name: format!("__imp_{}", import.symbol).into_bytes(),
             value: 0,
             size: 0,
             kind: SymbolKind::Data,
@@ -413,7 +471,7 @@ impl<'a> ObjectFactory<'a> {
         };
         let exp_imp_sym = obj.add_symbol(exp_imp_sym);
 
-        if !export.data {
+        if import.kind == ImportKind::Function {
             let (jmp_stub, relocations) = match self.machine {
                 MachineType::I386 => (&JMP_IX86_BYTES[..], &I386_RELOCATIONS[..]),
                 MachineType::ARMNT => (&JMP_ARM_BYTES[..], &ARM_RELOCATIONS[..]),
@@ -438,30 +496,31 @@ impl<'a> ObjectFactory<'a> {
         obj.add_relocation(id7, self.make_relocation(0, head_sym, 0, img_rel))
             .map_err(|e| Error::other(e.to_string()))?;
 
-        let by_ordinal = export.no_name.then_some(export.ordinal);
-        for section in [id4, id5] {
-            append_thunk(&mut obj, section, by_ordinal);
-        }
-
-        if by_ordinal.is_none() {
-            let id6_sym = obj.section_symbol(id6);
-            for section in [id4, id5] {
-                obj.add_relocation(section, self.make_relocation(0, id6_sym, 0, img_rel))
-                    .map_err(|e| Error::other(e.to_string()))?;
+        match import.lookup {
+            Lookup::Ordinal(n) => {
+                for section in [id4, id5] {
+                    append_thunk(&mut obj, section, Some(n));
+                }
             }
-
-            // The linker needs the decorated symbol, but the loader looks up
-            // the original spelling, which may itself start with an underscore.
-            let export_name = export
-                .name
-                .strip_prefix('_')
-                .filter(|name| options.should_prefix(self.machine, name))
-                .unwrap_or(&export.name);
-            let len = 2 + export_name.len() + 1;
-            let mut id6_data = vec![0; len];
-            id6_data[..2].copy_from_slice(&export.ordinal.to_le_bytes());
-            id6_data[2..len - 1].copy_from_slice(export_name.as_bytes());
-            obj.set_section_data(id6, id6_data, 2);
+            Lookup::Name { name, hint } => {
+                if name.contains('\0') {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "DLL export name contains null byte",
+                    ));
+                }
+                let id6_sym = obj.section_symbol(id6);
+                for section in [id4, id5] {
+                    append_thunk(&mut obj, section, None);
+                    obj.add_relocation(section, self.make_relocation(0, id6_sym, 0, img_rel))
+                        .map_err(|e| Error::other(e.to_string()))?;
+                }
+                let mut data = Vec::with_capacity(2 + name.len() + 1);
+                data.extend_from_slice(&hint.to_le_bytes());
+                data.extend_from_slice(name.as_bytes());
+                data.push(0);
+                obj.set_section_data(id6, data, 2);
+            }
         }
 
         let name = format!("{}_a_s{:05}.o", self.stem, seq);
@@ -503,20 +562,15 @@ mod test {
     #[test]
     fn test_i386_jump_stub_relocation() {
         let factory = ObjectFactory::new("foo.dll", MachineType::I386, None).unwrap();
-        let export = ShortExport {
-            name: "_bar".to_string(), // i386 names are mangled with a leading underscore
-            ext_name: None,
-            symbol_name: String::new(),
-            alias_target: String::new(),
-            ordinal: 0,
-            no_name: false,
-            data: false,
-            private: false,
-            constant: false,
+        let import = Import {
+            symbol: "_bar",
+            kind: ImportKind::Function,
+            lookup: Lookup::Name {
+                name: "bar",
+                hint: 0,
+            },
         };
-        let member = factory
-            .make_one(0, &export, ParseOptions::default())
-            .unwrap();
+        let member = factory.make_one(0, import).unwrap();
         let coff = member.buf.as_ref().as_ref();
 
         // --- Parse COFF file header (20 bytes) ---
@@ -607,20 +661,15 @@ mod test {
         let tail = factory.make_tail().unwrap();
         std::fs::write("tail.o", tail.buf.as_ref()).unwrap();
 
-        let export = ShortExport {
-            name: "PyAST_CompileEx".to_string(),
-            ext_name: None,
-            symbol_name: "".to_string(),
-            alias_target: "".to_string(),
-            ordinal: 0,
-            no_name: false,
-            data: false,
-            private: false,
-            constant: false,
+        let import = Import {
+            symbol: "PyAST_CompileEx",
+            kind: ImportKind::Function,
+            lookup: Lookup::Name {
+                name: "PyAST_CompileEx",
+                hint: 0,
+            },
         };
-        let exp = factory
-            .make_one(0, &export, ParseOptions::default())
-            .unwrap();
+        let exp = factory.make_one(0, import).unwrap();
         std::fs::write("exp.o", exp.buf.as_ref()).unwrap();
     }
 }
